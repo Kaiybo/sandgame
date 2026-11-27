@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sand Drop</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&display=swap">
+<style>
+  /* Layout: one centered column — header strip, sand picture, tray board stacked under it. Single candy look. */
+  :root {
+    --bg: #2a1f3d;
+    --frame: #ffb5c9;
+    --frame-dark: #d97a9a;
+    --board: #f6d3df;
+    --board-cell: #efc1d1;
+    --ink: #fff7fb;
+    --ink-soft: #d9c8ec;
+    --accent: #ffd93b;
+    --display: "Baloo 2", "Trebuchet MS", system-ui, sans-serif;
+    color-scheme: dark;
+  }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; }
+  body {
+    background: radial-gradient(circle at 50% 0%, #3d2b5a 0%, var(--bg) 60%);
+    background-color: var(--bg);
+    color: var(--ink);
+    font-family: var(--display);
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-block: 8px;
+    box-sizing: border-box;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .wrap { display: flex; flex-direction: column; align-items: center; gap: 8px; height: 100%; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; max-width: 460px; }
+  .lvl { display: flex; flex-direction: column; line-height: 1; min-width: 0; }
+  .lvl small { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-soft); font-weight: 600; }
+  .lvl b { font-size: 24px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .progress { flex: 1; height: 12px; border-radius: 99px; background: rgba(255,255,255,.12); overflow: hidden; max-width: 150px; }
+  .progress i { display: block; height: 100%; width: 0%; background: var(--accent); border-radius: 99px; transition: width .2s; }
+  button {
+    font-family: var(--display); font-weight: 800; font-size: 16px; color: #4a2340;
+    background: var(--frame); border: 0; border-radius: 12px; padding: 6px 14px; cursor: pointer;
+    box-shadow: 0 4px 0 var(--frame-dark);
+  }
+  button:active { transform: translateY(3px); box-shadow: 0 1px 0 var(--frame-dark); }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #stage { position: relative; flex: 1; width: 100%; display: flex; justify-content: center; align-items: flex-start; min-height: 0; }
+  canvas { display: block; touch-action: none; }
+  .hint { font-size: 14px; color: var(--ink-soft); text-align: center; margin: 0; }
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: rgba(42,31,61,.72); border-radius: 20px; text-align: center;
+  }
+  .overlay h2 { font-size: 40px; margin: 0; line-height: 1; color: var(--accent); text-wrap: balance; }
+  .overlay p { margin: 0; color: var(--ink); font-size: 18px; }
+  .overlay button { font-size: 22px; padding: 10px 26px; }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header>
+    <div class="lvl"><small id="lvlnum">Picture 1</small><b id="lvlname">Heart</b></div>
+    <div class="progress" title="Sand cleared"><i id="bar"></i></div>
+    <button id="restart" type="button">Restart</button>
+  </header>
+  <div id="stage">
+    <canvas id="cv"></canvas>
+    <div class="overlay" id="win" hidden>
+      <h2>Picture cleared!</h2>
+      <p id="winmsg">Every grain found its tray.</p>
+      <button id="next" type="button">Next picture</button>
+    </div>
+  </div>
+  <p class="hint">Drag trays up under the picture. Sand pours into a tray of the same color.</p>
+</div>
+
+<script>
+(() => {
+  const PW = 48, PH = 48;          // picture size in grains
+  const COLS = 6, ROWS = 6;        // tray board size in cells
+  const PX_PER_COL = PW / COLS;
+
+  const PAL = {
+    white:  '#f4f1ea', pink:  '#ff5fa2', red:    '#ee3b4f', orange: '#ff9a2e',
+    yellow: '#ffd93b', green: '#35c46c', blue:   '#3d7cf0', purple: '#9a5cf0',
+    brown:  '#8a5a3a', black: '#34303f', tan:    '#f0c48e', cyan:   '#47cde0'
+  };
+  const hex2rgb = h => [1,3,5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const shadeHex = (h, f) => {
+    const c = hex2rgb(h).map(v => Math.max(0, Math.min(255, Math.round(f >= 0 ? v + (255 - v) * f : v * (1 + f)))));
+    return `rgb(${c[0]},${c[1]},${c[2]})`;
+  };
+  const hash = (x, y) => { const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453; return s - Math.floor(s); };
+  const inCircle = (u, v, cx, cy, r) => (u - cx) ** 2 + (v - cy) ** 2 < r * r;
+
+  const LEVELS = [
+    { name: 'Heart', paint(u, v) {
+        const x = (u - 0.5) * 2.9, y = 1.4 - v * 2.9;
+        const inside = (x * x + y * y - 1) ** 3 - x * x * y * y * y <= 0;
+        if (!inside) return 'white';
+        if ((x + 0.55) ** 2 + (y - 0.6) ** 2 < 0.09) return 'pink';
+        return 'red';
+    }},
+    { name: 'Sunset', paint(u, v) {
+        if (v > 0.68 + 0.015 * Math.sin(u * 25)) {
+          const w = 0.13 * (1 - (v - 0.68) * 2.2);
+          if (Math.abs(u - 0.5) < w && Math.floor(v * PH) % 3 === 0) return 'yellow';
+          return 'blue';
+        }
+        if (inCircle(u, v, 0.5, 0.62, 0.2)) return 'yellow';
+        if (v < 0.3) return 'purple';
+        if (v < 0.5) return 'pink';
+        return 'orange';
+    }},
+    { name: 'Mushroom', paint(u, v) {
+        if (v > 0.84 + 0.025 * Math.sin(u * 22)) return 'green';
+        const capY = 0.5;
+        if (v < capY && ((u - 0.5) / 0.4) ** 2 + ((v - capY) / 0.34) ** 2 < 1) {
+          const dots = [[0.5, 0.27, 0.07], [0.3, 0.4, 0.055], [0.7, 0.4, 0.055], [0.38, 0.22, 0.04], [0.63, 0.24, 0.04]];
+          for (const [cx, cy, r] of dots) if (inCircle(u, v, cx, cy, r)) return 'white';
+          return 'red';
+        }
+        if (Math.abs(u - 0.5) < 0.11 + (v - 0.5) * 0.08 && v >= capY) return 'tan';
+        return 'cyan';
+    }},
+    { name: 'Watermelon', paint(u, v) {
+        const cx = 0.5, cy = 0.28, d = Math.hypot(u - cx, v - cy);
+        if (v > cy && d < 0.46) {
+          if (d > 0.41) return 'green';
+          if (d > 0.37) return 'white';
+          const seeds = [[0.3, 0.42], [0.42, 0.52], [0.58, 0.52], [0.7, 0.42], [0.5, 0.38], [0.36, 0.33], [0.64, 0.33], [0.5, 0.62]];
+          for (const [sx, sy] of seeds) if (((u - sx) / 0.018) ** 2 + ((v - sy) / 0.03) ** 2 < 1) return 'black';
+          return 'red';
+        }
+        return 'yellow';
+    }},
+    { name: 'Ice Cream', paint(u, v) {
+        if (inCircle(u, v, 0.5, 0.075, 0.055)) return 'red';
+        if (inCircle(u, v, 0.5, 0.25, 0.17)) return 'green';
+        if (inCircle(u, v, 0.5, 0.43, 0.21) && v < 0.56) return 'white';
+        if (v >= 0.5 && v < 0.96) {
+          const hw = 0.21 * (0.96 - v) / 0.46;
+          if (Math.abs(u - 0.5) < hw) {
+            const a = Math.round((u + v) * PW), b = Math.round((u - v) * PW + 200);
+            return (a % 6 === 0 || b % 6 === 0) ? 'brown' : 'tan';
+          }
+        }
+        return 'pink';
+    }},
+    { name: 'Ringed Planet', paint(u, v) {
+        const dx = u - 0.5, dy = v - 0.5;
+        const ang = -0.35, rx = dx * Math.cos(ang) - dy * Math.sin(ang), ry = dx * Math.sin(ang) + dy * Math.cos(ang);
+        const e = (rx / 0.46) ** 2 + (ry / 0.12) ** 2;
+        const onRing = e > 0.62 && e < 1;
+        const inPlanet = dx * dx + dy * dy < 0.26 * 0.26;
+        if (onRing && (ry > 0 || !inPlanet)) return 'orange';
+        if (inPlanet) return Math.floor((ry + 0.3) * 18) % 3 === 0 ? 'pink' : 'purple';
+        return hash(Math.floor(u * PW), Math.floor(v * PH)) < 0.05 ? 'white' : 'black';
+    }}
+  ];
+
+  // ---------- state ----------
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const pic = document.createElement('canvas'); pic.width = PW; pic.height = PH;
+  const pctx = pic.getContext('2d');
+  const img = pctx.createImageData(PW, PH);
+
+  let levelIdx = 0;
+  let colors = [];          // palette keys used in this level
+  let rgb = [];             // base rgb per color index
+  let grid, shade, total, remaining;
+  let blocks = [], dying = [], particles = [];
+  let drag = null;
+  let won = false;
+  let W = 300, cell = 50, gs = 6, boardY = 310, dpr = 1;
+
+  try { levelIdx = Math.max(0, parseInt(localStorage.getItem('sanddrop-level') || '0', 10) || 0) % LEVELS.length; } catch (e) {}
+
+  function rand(n) { return Math.floor(Math.random() * n); }
+
+  function loadLevel(i) {
+    levelIdx = i % LEVELS.length;
+    try { localStorage.setItem('sanddrop-level', String(levelIdx)); } catch (e) {}
+    const L = LEVELS[levelIdx];
+    document.getElementById('lvlnum').textContent = `Picture ${levelIdx + 1} of ${LEVELS.length}`;
+    document.getElementById('lvlname').textContent = L.name;
+    colors = []; const idx = {};
+    grid = new Int8Array(PW * PH); shade = new Uint8Array(PW * PH);
+    for (let y = 0; y < PH; y++) for (let x = 0; x < PW; x++) {
+      const k = L.paint((x + 0.5) / PW, (y + 0.5) / PH);
+      if (!(k in idx)) { idx[k] = colors.length; colors.push(k); }
+      grid[y * PW + x] = idx[k];
+      shade[y * PW + x] = rand(256);
+    }
+    rgb = colors.map(k => hex2rgb(PAL[k]));
+    total = remaining = PW * PH;
+    const counts = colors.map(() => 0);
+    for (let i = 0; i < grid.length; i++) counts[grid[i]]++;
+    buildBoard(counts);
+    dying = []; particles = []; drag = null; won = false;
+    document.getElementById('win').hidden = true;
+    updateBar();
+  }
+
+  function buildBoard(counts) {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const small = attempt > 200;
+      const per = 520 - levelIdx * 45;
+      const specs = [];
+      counts.forEach((cnt, ci) => {
+        if (!cnt) return;
+        const n = cnt < 80 ? 1 : Math.min(3, Math.max(1, Math.round(cnt / per)));
+        const shapes = [];
+        for (let k = 0; k < n; k++) {
+          const big = !small && cnt / n > 220 && Math.random() < 0.6;
+          const len = big ? 3 : 2;
+          shapes.push(Math.random() < 0.55 ? [len, 1] : [1, len]);
+        }
+        const area = shapes.reduce((a, s) => a + s[0] * s[1], 0);
+        let left = cnt;
+        shapes.forEach((s, k) => {
+          const cap = k === shapes.length - 1 ? left : Math.round(cnt * s[0] * s[1] / area);
+          left -= cap;
+          specs.push({ color: ci, w: s[0], h: s[1], cap });
+        });
+      });
+      specs.sort((a, b) => b.w * b.h - a.w * a.h);
+      const occ = new Array(COLS * ROWS).fill(false);
+      const placed = [];
+      let ok = true;
+      for (const s of specs) {
+        const opts = [];
+        for (let y = 1; y + s.h <= ROWS; y++) for (let x = 0; x + s.w <= COLS; x++) {
+          let free = true;
+          for (let yy = y; yy < y + s.h && free; yy++) for (let xx = x; xx < x + s.w; xx++) if (occ[yy * COLS + xx]) { free = false; break; }
+          if (free) opts.push([x, y]);
+        }
+        if (!opts.length) { ok = false; break; }
+        const [x, y] = opts[rand(opts.length)];
+        for (let yy = y; yy < y + s.h; yy++) for (let xx = x; xx < x + s.w; xx++) occ[yy * COLS + xx] = true;
+        placed.push({ ...s, x, y, rx: x, ry: y, fill: 0, shown: 0, pop: 0 });
+      }
+      if (ok) { blocks = placed; return; }
+    }
+    blocks = [];
+  }
+
+  function blockAt(cx, cy, ignore) {
+    for (const b of blocks) if (b !== ignore && cx >= b.x && cx < b.x + b.w && cy >= b.y && cy < b.y + b.h) return b;
+    return null;
+  }
+  function canPlace(b, x, y) {
+    if (x < 0 || y < 0 || x + b.w > COLS || y + b.h > ROWS) return false;
+    for (let yy = y; yy < y + b.h; yy++) for (let xx = x; xx < x + b.w; xx++) if (blockAt(xx, yy, b)) return false;
+    return true;
+  }
+
+  // ---------- simulation ----------
+  function step() {
+    // drain bottom row into trays sitting in the board's top row
+    const y = PH - 1;
+    for (let x = 0; x < PW; x++) {
+      const i = y * PW + x, c = grid[i];
+      if (c < 0) continue;
+      const b = blockAt(Math.floor(x / PX_PER_COL), 0, drag && drag.moved ? null : null);
+      if (!b || b.y !== 0 || b.color !== c || b.fill >= b.cap) continue;
+      grid[i] = -1; b.fill++; remaining--;
+      if (particles.length < 500 && Math.random() < 0.7) {
+        particles.push({ x: x + 0.5, y: PH, vy: 0.3 + Math.random() * 0.3, c, s: shade[i], end: PH + (b.h * cell / gs) * 0.5 + 2 });
+      }
+      if (b.fill >= b.cap) {
+        blocks.splice(blocks.indexOf(b), 1);
+        b.pop = 0; dying.push(b);
+        if (drag && drag.b === b) drag = null;
+      }
+    }
+    // gravity, bottom-up
+    for (let y2 = PH - 2; y2 >= 0; y2--) {
+      const rev = Math.random() < 0.5;
+      for (let k = 0; k < PW; k++) {
+        const x = rev ? PW - 1 - k : k;
+        const i = y2 * PW + x;
+        if (grid[i] < 0) continue;
+        const below = i + PW;
+        if (grid[below] < 0) { move(i, below); continue; }
+        const d = Math.random() < 0.5 ? -1 : 1;
+        for (const dd of [d, -d]) {
+          const nx = x + dd;
+          if (nx < 0 || nx >= PW) continue;
+          const t = (y2 + 1) * PW + nx;
+          if (grid[t] < 0 && grid[y2 * PW + nx] < 0) { move(i, t); break; }
+        }
+      }
+    }
+  }
+  function move(a, b) { grid[b] = grid[a]; shade[b] = shade[a]; grid[a] = -1; }
+
+  // ---------- layout ----------
+  function layout() {
+    const stage = document.getElementById('stage');
+    const aw = stage.clientWidth, ah = stage.clientHeight;
+    const gap = 10, pad = 10;
+    W = Math.floor(Math.min(aw - pad * 2, 440, (ah - gap - pad * 2) / (1 + ROWS / COLS)));
+    W = Math.max(180, W - (W % COLS));
+    cell = W / COLS; gs = W / PW;
+    boardY = pad + W + gap;
+    const cw = W + pad * 2, ch = boardY + ROWS * cell + pad;
+    dpr = Math.min(3, window.devicePixelRatio || 1);
+    cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
+    cv.style.width = cw + 'px'; cv.style.height = ch + 'px';
+  }
+  const PAD = 10;
+
+  // ---------- drawing ----------
+  function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+  function draw() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const cw = cv.width / dpr, ch = cv.height / dpr;
+    ctx.clearRect(0, 0, cw, ch);
+    // frame
+    ctx.fillStyle = '#d97a9a'; rr(0, 4, cw, ch - 4, 22); ctx.fill();
+    ctx.fillStyle = '#ffb5c9'; rr(0, 0, cw, ch - 4, 22); ctx.fill();
+    // picture well
+    ctx.fillStyle = '#3a2f4d'; rr(PAD - 3, PAD - 3, W + 6, W + 6, 8); ctx.fill();
+    const d = img.data;
+    for (let i = 0; i < grid.length; i++) {
+      const c = grid[i], o = i * 4;
+      if (c < 0) { d[o + 3] = 0; continue; }
+      const base = rgb[c], s = shade[i];
+      const f = 0.86 + (s / 255) * 0.24 - (s < 12 ? 0.25 : 0);
+      d[o] = Math.min(255, base[0] * f); d[o + 1] = Math.min(255, base[1] * f); d[o + 2] = Math.min(255, base[2] * f); d[o + 3] = 255;
+    }
+    pctx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(pic, PAD, PAD, W, W);
+
+    // board
+    ctx.fillStyle = '#e9a9bf'; rr(PAD - 3, boardY - 3, W + 6, ROWS * cell + 6, 10); ctx.fill();
+    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+      ctx.fillStyle = y === 0 ? '#f8dbe5' : '#efc1d1';
+      rr(PAD + x * cell + 2, boardY + y * cell + 2, cell - 4, cell - 4, 6); ctx.fill();
+    }
+    // funnel marks on the top row
+    ctx.fillStyle = 'rgba(217,122,154,.55)';
+    for (let x = 0; x < COLS; x++) {
+      const cx = PAD + x * cell + cell / 2, cy = boardY + cell / 2;
+      ctx.beginPath(); ctx.moveTo(cx - cell * 0.14, cy - cell * 0.08); ctx.lineTo(cx + cell * 0.14, cy - cell * 0.08); ctx.lineTo(cx, cy + cell * 0.1); ctx.fill();
+    }
+
+    // particles (falling sand between picture and trays)
+    for (const p of particles) {
+      const base = rgb[p.c];
+      ctx.fillStyle = `rgb(${base[0]},${base[1]},${base[2]})`;
+      ctx.fillRect(PAD + p.x * gs - gs * 0.4, PAD + p.y * gs, gs * 0.8, gs * 0.8);
+    }
+
+    const order = blocks.filter(b => !drag || b !== drag.b);
+    for (const b of order) drawBlock(b, 1, 0);
+    for (const b of dying) drawBlock(b, 1 - b.pop, b.pop);
+    if (drag) drawBlock(drag.b, 1, 0, true);
+  }
+
+  function drawBlock(b, alpha, pop, lifted) {
+    const key = colors[b.color], hex = PAL[key];
+    const s = 1 + pop * 0.25 + (lifted ? 0.04 : 0);
+    const bw = b.w * cell, bh = b.h * cell;
+    const cx = PAD + b.rx * cell + bw / 2, cy = boardY + b.ry * cell + bh / 2;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, alpha);
+    ctx.translate(cx, cy); ctx.scale(s, s);
+    const x = -bw / 2 + 3, y = -bh / 2 + 3, w = bw - 6, h = bh - 6;
+    if (lifted) { ctx.fillStyle = 'rgba(40,20,50,.25)'; rr(x + 3, y + 8, w, h, 12); ctx.fill(); }
+    ctx.fillStyle = shadeHex(hex, -0.3); rr(x, y + 4, w, h - 4, 12); ctx.fill();
+    ctx.fillStyle = hex; rr(x, y, w, h - 5, 12); ctx.fill();
+    // inner slot
+    const ix = x + w * 0.1, iy = y + Math.min(10, h * 0.12), iw = w * 0.8, ih = h - 5 - Math.min(10, h * 0.12) * 2;
+    ctx.fillStyle = shadeHex(hex, -0.42); rr(ix, iy, iw, ih, 7); ctx.fill();
+    // sand level
+    b.shown += (b.fill / b.cap - b.shown) * 0.25;
+    const fh = ih * Math.min(1, b.shown);
+    if (fh > 0.5) {
+      ctx.save(); rr(ix, iy, iw, ih, 7); ctx.clip();
+      ctx.fillStyle = shadeHex(hex, 0.12); ctx.fillRect(ix, iy + ih - fh, iw, fh);
+      ctx.fillStyle = shadeHex(hex, 0.35); ctx.fillRect(ix, iy + ih - fh, iw, Math.min(3, fh));
+      ctx.restore();
+    }
+    // shine
+    ctx.fillStyle = 'rgba(255,255,255,.35)'; rr(x + 6, y + 3, w - 12, 3, 2); ctx.fill();
+    // percent
+    const pct = Math.floor(b.fill / b.cap * 100) + '%';
+    const fs = Math.max(11, Math.min(17, cell * 0.24));
+    ctx.font = `800 ${fs}px "Baloo 2", system-ui, sans-serif`;
+    ctx.textAlign = 'right'; ctx.textBaseline = 'alphabetic';
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(30,20,40,.55)';
+    ctx.strokeText(pct, x + w - 8, y + h - 10);
+    ctx.fillStyle = '#fff'; ctx.fillText(pct, x + w - 8, y + h - 10);
+    ctx.restore();
+  }
+
+  // ---------- input ----------
+  function boardPoint(e) {
+    const r = cv.getBoundingClientRect();
+    return { x: (e.clientX - r.left - PAD) / cell, y: (e.clientY - r.top - boardY) / cell };
+  }
+  cv.addEventListener('pointerdown', e => {
+    if (won) return;
+    const p = boardPoint(e);
+    const b = blockAt(Math.floor(p.x), Math.floor(p.y));
+    if (!b) return;
+    drag = { b, sx: p.x, sy: p.y, ox: b.x, oy: b.y };
+    cv.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const p = boardPoint(e), b = drag.b;
+    const tx = Math.round(drag.ox + p.x - drag.sx), ty = Math.round(drag.oy + p.y - drag.sy);
+    // walk one cell at a time toward the target, sliding around other trays
+    for (let guard = 0; guard < 20 && (b.x !== tx || b.y !== ty); guard++) {
+      const dx = Math.sign(tx - b.x), dy = Math.sign(ty - b.y);
+      const preferX = Math.abs(tx - b.x) >= Math.abs(ty - b.y);
+      const tries = preferX ? [[dx, 0], [0, dy]] : [[0, dy], [dx, 0]];
+      let moved = false;
+      for (const [mx, my] of tries) {
+        if (!mx && !my) continue;
+        if (canPlace(b, b.x + mx, b.y + my)) { b.x += mx; b.y += my; moved = true; break; }
+      }
+      if (!moved) break;
+    }
+  });
+  const endDrag = () => { drag = null; };
+  cv.addEventListener('pointerup', endDrag);
+  cv.addEventListener('pointercancel', endDrag);
+
+  document.getElementById('restart').addEventListener('click', () => loadLevel(levelIdx));
+  document.getElementById('next').addEventListener('click', () => loadLevel(levelIdx + 1));
+
+  function updateBar() {
+    document.getElementById('bar').style.width = ((1 - remaining / total) * 100).toFixed(1) + '%';
+  }
+
+  // ---------- loop ----------
+  let last = 0, acc = 0;
+  function frame(t) {
+    const dt = Math.min(50, t - (last || t)); last = t;
+    acc += dt;
+    let steps = 0;
+    while (acc >= 16 && steps < 4) { step(); step(); acc -= 16; steps++; }
+    if (steps === 4) acc = 0;
+    for (const b of blocks) { b.rx += (b.x - b.rx) * 0.35; b.ry += (b.y - b.ry) * 0.35; }
+    for (const b of dying) b.pop += dt / 350;
+    dying = dying.filter(b => b.pop < 1);
+    for (const p of particles) { p.vy += 0.08; p.y += p.vy; }
+    particles = particles.filter(p => p.y < p.end);
+    updateBar();
+    if (!won && remaining === 0 && !dying.length) {
+      won = true;
+      document.getElementById('winmsg').textContent =
+        levelIdx === LEVELS.length - 1 ? 'That was the last picture. Play them again?' : 'Every grain found its tray.';
+      document.getElementById('next').textContent = levelIdx === LEVELS.length - 1 ? 'Start over' : 'Next picture';
+      document.getElementById('win').hidden = false;
+    }
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  window.__sandDrop = { loadLevel, get blocks() { return blocks; }, get remaining() { return remaining; }, bottom: () => Array.from(grid.slice((PH-1)*PW)), canPlace, colorsAt: () => colors };
+  window.addEventListener('resize', layout);
+  loadLevel(levelIdx);
+  layout();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
